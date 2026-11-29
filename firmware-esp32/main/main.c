@@ -18,6 +18,7 @@
 #include "esp_http_client.h"
 #include "driver/rmt_tx.h"
 #include "esp_rom_sys.h"
+#include "esp_adc/adc_oneshot.h"
 #include <stdlib.h>
 
 #include "secrets.h"   // WIFI_SSID, WIFI_PASSWORD, BACKEND_URL
@@ -26,9 +27,10 @@ static const char *TAG = "LID_SENSORS";
 static const char *NET_TAG = "NETWORK";
 static const char *CAM_TAG = "CAMERA";
 static const char *REM_TAG = "REMINDER";
+static const char *PULSE_TAG = "PULSE";
 
 #define DEVICE_ID "medstation01"
-#define FIRMWARE_VERSION "0.4.0"
+#define FIRMWARE_VERSION "0.5.0"
 
 // One entry per lid, left to right
 // Reed switch between the pin and GND, internal pull up: magnet near (closed) = LOW, magnet away (open) = HIGH.
@@ -114,6 +116,21 @@ static const lid_cfg_t LIDS[] = {
 #define FLASH_MS 3000             // green/yellow/red result flash after an opening
 #define REMINDER_TICK_MS 20
 
+// Pulse sensor (Comimark, analog): signal -> D34 (ADC1, input only), + -> 3.3 V, - -> GND.
+// Hold the Silence button PULSE_HOLD_MS to take a reading: 2 s to settle, then 10 s at 50 Hz,
+// posted to /api/pulse. The backend works out the BPM (app/pulse_rules.py).
+#define PULSE_PIN GPIO_NUM_34
+#define PULSE_HOLD_MS 1500
+#define PULSE_SETTLE_MS 2000
+#define PULSE_RATE_HZ 50
+#define PULSE_SECONDS 10
+#define PULSE_SAMPLES (PULSE_RATE_HZ * PULSE_SECONDS)
+#define PULSE_OVERSAMPLE 4        // ADC reads averaged per sample (less noise)
+#define PULSE_FLAT_P2P 30         // raw peak-to-peak below this = probably no finger (log hint only)
+#define PULSE_RESULT_MS 3000      // green/red result on all LEDs
+#define PULSE_PRINT_SAMPLES 1     // 1 = print the raw samples to the serial monitor
+#define PULSE_BODY_MAX 4096
+
 typedef struct {
     int compartment;
     int64_t opened_ms;   // when the lid sensor reported OPEN
@@ -147,6 +164,12 @@ static int64_t snooze_until_ms = 0;
 static flash_t flash_color[MAX_COMPARTMENT + 1];
 static int64_t flash_until_ms[MAX_COMPARTMENT + 1];
 static TaskHandle_t heartbeat_task_handle = NULL;
+
+// Pulse reading state, guarded by ui_lock (pulse_task writes, reminder_task draws it).
+typedef enum { PULSE_IDLE = 0, PULSE_MEASURING, PULSE_SENDING, PULSE_DONE_OK, PULSE_DONE_BAD } pulse_phase_t;
+static pulse_phase_t pulse_phase = PULSE_IDLE;
+static int64_t pulse_phase_ms = 0;
+static TaskHandle_t pulse_task_handle = NULL;
 
 static int64_t now_ms(void) {
     return esp_timer_get_time() / 1000;
@@ -700,6 +723,8 @@ static void reminder_task(void *arg) {
     int last_button = 1;
     int stable_button = 1;
     int64_t button_change_ms = 0;
+    int64_t press_start_ms = 0;
+    bool pulse_fired = false;
     int64_t beep_cycle_start = 0;
     bool was_buzzing = false;
     bool was_stale = false;
@@ -717,6 +742,8 @@ static void reminder_task(void *arg) {
         if (t - button_change_ms > BUTTON_DEBOUNCE_MS && b != stable_button) {
             stable_button = b;
             if (stable_button == 0) {
+                press_start_ms = t;
+                pulse_fired = false;
                 xSemaphoreTake(ui_lock, portMAX_DELAY);
                 silenced_mask = due_mask;
                 snooze_until_ms = t + SNOOZE_MS;
@@ -730,6 +757,15 @@ static void reminder_task(void *arg) {
             }
         }
 
+        // Held long enough: start a pulse reading (once per press)
+        if (stable_button == 0 && !pulse_fired && t - press_start_ms >= PULSE_HOLD_MS) {
+            pulse_fired = true;
+            if (pulse_task_handle != NULL) {
+                ESP_LOGI(PULSE_TAG, "Silence Held %d ms: Starting Pulse Reading", PULSE_HOLD_MS);
+                xTaskNotifyGive(pulse_task_handle);
+            }
+        }
+
         // Snapshot the shared state
         xSemaphoreTake(ui_lock, portMAX_DELAY);
         bool stale = due_updated_ms == 0 || (t - due_updated_ms) > DUE_STALE_MS;
@@ -740,7 +776,12 @@ static void reminder_task(void *arg) {
         for (int c = 1; c <= MAX_COMPARTMENT; c++) {
             flash[c] = (t < flash_until_ms[c]) ? flash_color[c] : FLASH_NONE;
         }
+        pulse_phase_t pphase = pulse_phase;
+        int64_t pdt = t - pulse_phase_ms;
         xSemaphoreGive(ui_lock);
+        if ((pphase == PULSE_DONE_OK || pphase == PULSE_DONE_BAD) && pdt >= PULSE_RESULT_MS) {
+            pphase = PULSE_IDLE;   // result shown long enough
+        }
 
         if (stale && !was_stale && due_updated_ms != 0) {
             ESP_LOGW(REM_TAG, "No Heartbeat Reply for %d s: reminders paused until the backend answers", DUE_STALE_MS / 1000);
@@ -760,6 +801,18 @@ static void reminder_task(void *arg) {
                 led_set(c, 0, 0, 255);
             }
         }
+        // Pulse reading: all compartments purple while measuring, then green (BPM) or red (no BPM)
+        if (pphase != PULSE_IDLE) {
+            for (int c = 1; c <= MAX_COMPARTMENT; c++) {
+                if (pphase == PULSE_DONE_OK) {
+                    led_set(c, 0, 255, 0);
+                } else if (pphase == PULSE_DONE_BAD) {
+                    led_set(c, 255, 0, 0);
+                } else {
+                    led_set(c, 160, 0, 255);
+                }
+            }
+        }
         if (memcmp(led_buf, last_leds_key, sizeof(led_buf)) != 0) {
             leds_show();
             memcpy(last_leds_key, led_buf, sizeof(led_buf));
@@ -777,9 +830,173 @@ static void reminder_task(void *arg) {
             int64_t phase = (t - beep_cycle_start) % (2 * BEEP_ON_MS + BEEP_GAP_MS + BEEP_QUIET_MS);
             on = phase < BEEP_ON_MS || (phase >= BEEP_ON_MS + BEEP_GAP_MS && phase < 2 * BEEP_ON_MS + BEEP_GAP_MS);
         }
+        // Pulse reading beeps replace the reminder beeps: 1 short = start,
+        // 2 short = BPM received, 1 long = no BPM
+        if (pphase == PULSE_MEASURING) {
+            on = pdt < 150;
+        } else if (pphase == PULSE_SENDING) {
+            on = false;
+        } else if (pphase == PULSE_DONE_OK) {
+            on = pdt < 100 || (pdt >= 200 && pdt < 300);
+        } else if (pphase == PULSE_DONE_BAD) {
+            on = pdt < 600;
+        }
         buzzer_set(on);
 
         vTaskDelay(pdMS_TO_TICKS(REMINDER_TICK_MS));
+    }
+}
+
+/* Pulse sensor */
+
+static adc_oneshot_unit_handle_t pulse_adc = NULL;
+static adc_channel_t pulse_chan;
+static char pulse_url[160];
+
+static void pulse_init(void) {
+    adc_unit_t unit;
+    ESP_ERROR_CHECK(adc_oneshot_io_to_channel(PULSE_PIN, &unit, &pulse_chan));   // GPIO 34 = ADC1 channel 6
+    adc_oneshot_unit_init_cfg_t unit_cfg = {.unit_id = unit};
+    ESP_ERROR_CHECK(adc_oneshot_new_unit(&unit_cfg, &pulse_adc));
+    adc_oneshot_chan_cfg_t chan_cfg = {
+        .atten = ADC_ATTEN_DB_12,        // full 0 to ~3.1 V range (sensor runs on 3.3 V)
+        .bitwidth = ADC_BITWIDTH_12,     // 0..4095, what the backend expects
+    };
+    ESP_ERROR_CHECK(adc_oneshot_config_channel(pulse_adc, pulse_chan, &chan_cfg));
+
+#ifdef PULSE_URL
+    snprintf(pulse_url, sizeof(pulse_url), "%s", PULSE_URL);
+#else
+    const char *suffix = "/api/events";
+    size_t n = strlen(BACKEND_URL), m = strlen(suffix);
+    if (n > m && strcmp(BACKEND_URL + n - m, suffix) == 0) {
+        snprintf(pulse_url, sizeof(pulse_url), "%.*s/api/pulse", (int)(n - m), BACKEND_URL);
+    } else {
+        pulse_url[0] = '\0';
+        ESP_LOGE(PULSE_TAG, "BACKEND_URL does not end in /api/events: add PULSE_URL to secrets.h");
+    }
+#endif
+    ESP_LOGI(PULSE_TAG, "Pulse Sensor on GPIO %d (ADC1 channel %d). Hold Silence %d ms to take a reading.",
+             (int)PULSE_PIN, (int)pulse_chan, PULSE_HOLD_MS);
+}
+
+static int pulse_read_raw(void) {
+    int sum = 0;
+    for (int k = 0; k < PULSE_OVERSAMPLE; k++) {
+        int raw = 0;
+        if (adc_oneshot_read(pulse_adc, pulse_chan, &raw) == ESP_OK) {
+            sum += raw;
+        }
+    }
+    return sum / PULSE_OVERSAMPLE;
+}
+
+static void set_pulse_phase(pulse_phase_t phase) {
+    xSemaphoreTake(ui_lock, portMAX_DELAY);
+    pulse_phase = phase;
+    pulse_phase_ms = now_ms();
+    xSemaphoreGive(ui_lock);
+}
+
+// Copies the string value of "key":"..." from a JSON reply into out (empty if missing).
+static void parse_json_string(const char *resp, const char *key, char *out, int out_size) {
+    char pattern[32];
+    snprintf(pattern, sizeof(pattern), "\"%s\":\"", key);
+    out[0] = '\0';
+    const char *p = strstr(resp, pattern);
+    if (p == NULL) {
+        return;
+    }
+    p += strlen(pattern);
+    int i = 0;
+    while (p[i] != '\0' && p[i] != '"' && i < out_size - 1) {
+        out[i] = p[i];
+        i++;
+    }
+    out[i] = '\0';
+}
+
+// Waits for a long press, records PULSE_SECONDS of samples, posts them, shows the result.
+static void pulse_task(void *arg) {
+    (void)arg;
+    static uint16_t samples[PULSE_SAMPLES];
+    static char body[PULSE_BODY_MAX];
+    static char resp[HTTP_RESPONSE_MAX];
+
+    while (1) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+
+        set_pulse_phase(PULSE_MEASURING);
+        ESP_LOGI(PULSE_TAG, "Place Your Fingertip on the Sensor and Hold Still (%d s settle + %d s reading)",
+                 PULSE_SETTLE_MS / 1000, PULSE_SECONDS);
+        vTaskDelay(pdMS_TO_TICKS(PULSE_SETTLE_MS));
+
+        // Fixed rate sampling: 20 ms = 2 ticks at CONFIG_FREERTOS_HZ 100.
+        int64_t start_us = esp_timer_get_time();
+        TickType_t last_wake = xTaskGetTickCount();
+        int lo = 4095, hi = 0;
+        for (int i = 0; i < PULSE_SAMPLES; i++) {
+            int v = pulse_read_raw();
+            samples[i] = (uint16_t)v;
+            if (v < lo) lo = v;
+            if (v > hi) hi = v;
+            vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(1000 / PULSE_RATE_HZ));
+        }
+        double seconds = (double)(esp_timer_get_time() - start_us) / 1e6;
+        double rate = PULSE_SAMPLES / seconds;   // the real rate, sent to the backend
+        ESP_LOGI(PULSE_TAG, "Recorded %d Samples in %.2f s (%.2f Hz). Raw Min %d, Max %d, Peak-to-Peak %d",
+                 PULSE_SAMPLES, seconds, rate, lo, hi, hi - lo);
+        if (hi - lo < PULSE_FLAT_P2P) {
+            ESP_LOGW(PULSE_TAG, "Signal Very Flat: is a finger on the sensor? Is the signal wire on D34?");
+        }
+#if PULSE_PRINT_SAMPLES
+        for (int i = 0; i < PULSE_SAMPLES; i += 25) {
+            char line[200];
+            int len = snprintf(line, sizeof(line), "%4.1fs:", (double)i / PULSE_RATE_HZ);
+            for (int k = i; k < i + 25 && k < PULSE_SAMPLES; k++) {
+                len += snprintf(line + len, sizeof(line) - len, " %d", samples[k]);
+            }
+            ESP_LOGI(PULSE_TAG, "%s", line);
+        }
+#endif
+
+        set_pulse_phase(PULSE_SENDING);
+        if (pulse_url[0] == '\0' || !(xEventGroupGetBits(wifi_events) & WIFI_CONNECTED_BIT)) {
+            ESP_LOGW(PULSE_TAG, "No Wi-Fi: Pulse Reading Not Sent");
+            set_pulse_phase(PULSE_DONE_BAD);
+            continue;
+        }
+
+        int len = snprintf(body, sizeof(body), "{\"device_id\":\"%s\",\"sample_rate_hz\":%.2f,\"samples\":[",
+                           DEVICE_ID, rate);
+        for (int i = 0; i < PULSE_SAMPLES && len < (int)sizeof(body) - 8; i++) {
+            len += snprintf(body + len, sizeof(body) - len, "%s%u", i ? "," : "", samples[i]);
+        }
+        snprintf(body + len, sizeof(body) - len, "]}");
+
+        long long elapsed = 0;
+        int status = http_post(pulse_url, body, resp, sizeof(resp), &elapsed);
+        if (status == 201) {
+            char quality[16], reason[96];
+            parse_json_string(resp, "quality", quality, sizeof(quality));
+            parse_json_string(resp, "reason", reason, sizeof(reason));
+            const char *b = strstr(resp, "\"bpm\":");
+            int bpm = (b != NULL) ? atoi(b + strlen("\"bpm\":")) : 0;   // "null" -> 0
+            if (bpm > 0) {
+                ESP_LOGI(PULSE_TAG, "Pulse Result: %d BPM (%s), %s (%lld ms)", bpm, quality, reason, elapsed);
+                set_pulse_phase(PULSE_DONE_OK);
+            } else {
+                ESP_LOGW(PULSE_TAG, "Pulse Result: No BPM (%s), %s (%lld ms)", quality, reason, elapsed);
+                set_pulse_phase(PULSE_DONE_BAD);
+            }
+        } else {
+            if (status == 404) {
+                ESP_LOGW(PULSE_TAG, "Pulse POST 404: migration 007 applied, backend restarted, device_id known?");
+            } else if (status > 0) {
+                ESP_LOGW(PULSE_TAG, "Pulse POST returned %d: %s", status, resp);
+            }
+            set_pulse_phase(PULSE_DONE_BAD);
+        }
     }
 }
 
@@ -855,7 +1072,7 @@ void app_main(void) {
     }
     ESP_ERROR_CHECK(ret);
 
-    ESP_LOGI(TAG, "--- MediSense v%s: 7 Lids + Camera UART + Wi-Fi + Events + Heartbeat + Reminders (re-arm %d ms, camera wait %d ms) ---",
+    ESP_LOGI(TAG, "--- MediSense v%s: 7 Lids + Camera UART + Wi-Fi + Events + Heartbeat + Reminders + Pulse (re-arm %d ms, camera wait %d ms) ---",
              FIRMWARE_VERSION, REARM_CLOSED_MS, CAMERA_WAIT_MS);
 
     // Reed rail has no external resistors
@@ -889,6 +1106,8 @@ void app_main(void) {
     heartbeat_url_init();
     xTaskCreate(heartbeat_task, "heartbeat_task", 6144, NULL, 4, &heartbeat_task_handle);
     xTaskCreate(reminder_task, "reminder_task", 4096, NULL, 4, NULL);
+    pulse_init();
+    xTaskCreate(pulse_task, "pulse_task", 6144, NULL, 5, &pulse_task_handle);
 
     EventBits_t bits = xEventGroupWaitBits(wifi_events, WIFI_CONNECTED_BIT,
                                            pdFALSE, pdTRUE,
