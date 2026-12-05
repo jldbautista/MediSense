@@ -28,9 +28,10 @@ static const char *NET_TAG = "NETWORK";
 static const char *CAM_TAG = "CAMERA";
 static const char *REM_TAG = "REMINDER";
 static const char *PULSE_TAG = "PULSE";
+static const char *LC_TAG = "LOAD_CELL";
 
 #define DEVICE_ID "medstation01"
-#define FIRMWARE_VERSION "0.5.0"
+#define FIRMWARE_VERSION "0.6.0"
 
 // One entry per lid, left to right
 // Reed switch between the pin and GND, internal pull up: magnet near (closed) = LOW, magnet away (open) = HIGH.
@@ -130,6 +131,23 @@ static const lid_cfg_t LIDS[] = {
 #define PULSE_RESULT_MS 3000      // green/red result on all LEDs
 #define PULSE_PRINT_SAMPLES 1     // 1 = print the raw samples to the serial monitor
 #define PULSE_BODY_MAX 4096
+
+// Load cells: two 1 kg bars under the organizer board, each with its own HX711 (VCC on 3.3 V).
+// #1 = front bar (Sun end): DT -> D25, SCK -> D26. #2 = back bar (Sat end): DT -> D35 (input only), SCK -> D33.
+// v0.6.0 desk test: tare at boot (bars unloaded), then print #1, #2 and the sum to the serial monitor.
+#define LC1_DT_PIN GPIO_NUM_25
+#define LC1_SCK_PIN GPIO_NUM_26
+#define LC2_DT_PIN GPIO_NUM_35
+#define LC2_SCK_PIN GPIO_NUM_33
+#define LC1_SIGN 1                // set to -1 if bar #1 goes negative when pressed
+#define LC2_SIGN 1                // set to -1 if bar #2 goes negative when pressed
+#define LC1_COUNTS_PER_GRAM 0.0f  // 0 = not calibrated yet (print counts only)
+#define LC2_COUNTS_PER_GRAM 0.0f
+#define LC_TARE_SAMPLES 20        // ~2 s at the HX711's 10 readings per second
+#define LC_AVERAGE 5              // moving average over the last 5 readings
+#define LC_PRINT_MS 500
+#define LC_READY_TIMEOUT_MS 300   // no reading this long = HX711 not answering
+#define LC_STUCK_READINGS 20      // this many identical readings in a row = DT not connected (GPIO 35 has no pull up)
 
 typedef struct {
     int compartment;
@@ -847,6 +865,193 @@ static void reminder_task(void *arg) {
     }
 }
 
+/* Load cells (HX711, bit-banged) */
+
+typedef struct {
+    gpio_num_t dt;
+    gpio_num_t sck;
+    int sign;
+    float counts_per_gram;
+    const char *name;
+    int32_t offset;          // tare value
+    int32_t avg_buf[LC_AVERAGE];
+    int avg_count;
+    int avg_next;
+    bool ok;
+    int32_t last_raw;
+    int same_count;          // identical raw readings in a row (a real HX711 always jitters)
+} load_cell_t;
+
+static load_cell_t load_cells[2] = {
+    {.dt = LC1_DT_PIN, .sck = LC1_SCK_PIN, .sign = LC1_SIGN, .counts_per_gram = LC1_COUNTS_PER_GRAM, .name = "#1 Front"},
+    {.dt = LC2_DT_PIN, .sck = LC2_SCK_PIN, .sign = LC2_SIGN, .counts_per_gram = LC2_COUNTS_PER_GRAM, .name = "#2 Back"},
+};
+static portMUX_TYPE lc_mux = portMUX_INITIALIZER_UNLOCKED;
+
+static void load_cells_init(void) {
+    for (int i = 0; i < 2; i++) {
+        gpio_config_t sck_cfg = {
+            .pin_bit_mask = 1ULL << load_cells[i].sck,
+            .mode = GPIO_MODE_OUTPUT,
+            .pull_up_en = GPIO_PULLUP_DISABLE,
+            .pull_down_en = GPIO_PULLDOWN_DISABLE,
+            .intr_type = GPIO_INTR_DISABLE,
+        };
+        ESP_ERROR_CHECK(gpio_config(&sck_cfg));
+        gpio_set_level(load_cells[i].sck, 0);   // SCK low = HX711 awake
+
+        // GPIO 35 is input only and has no internal pull up; GPIO 25 gets one so an unplugged DT reads "not ready".
+        gpio_config_t dt_cfg = {
+            .pin_bit_mask = 1ULL << load_cells[i].dt,
+            .mode = GPIO_MODE_INPUT,
+            .pull_up_en = (load_cells[i].dt == GPIO_NUM_35) ? GPIO_PULLUP_DISABLE : GPIO_PULLUP_ENABLE,
+            .pull_down_en = GPIO_PULLDOWN_DISABLE,
+            .intr_type = GPIO_INTR_DISABLE,
+        };
+        ESP_ERROR_CHECK(gpio_config(&dt_cfg));
+    }
+    ESP_LOGI(LC_TAG, "Load Cells: #1 Front DT GPIO %d / SCK GPIO %d, #2 Back DT GPIO %d / SCK GPIO %d",
+             (int)LC1_DT_PIN, (int)LC1_SCK_PIN, (int)LC2_DT_PIN, (int)LC2_SCK_PIN);
+}
+
+// One HX711 reading (channel A, gain 128). Waits for DT to go low (data ready).
+// Returns false if the HX711 does not answer within LC_READY_TIMEOUT_MS.
+static bool hx711_read(load_cell_t *lc, int32_t *out) {
+    int64_t start = now_ms();
+    while (gpio_get_level(lc->dt) != 0) {
+        if (now_ms() - start > LC_READY_TIMEOUT_MS) {
+            return false;
+        }
+        vTaskDelay(1);
+    }
+    uint32_t v = 0;
+    // SCK must not stay high over 60 us (the HX711 would power down), so no task switch during the 25 pulses.
+    portENTER_CRITICAL(&lc_mux);
+    for (int b = 0; b < 24; b++) {
+        gpio_set_level(lc->sck, 1);
+        esp_rom_delay_us(1);
+        v = (v << 1) | (uint32_t)gpio_get_level(lc->dt);
+        gpio_set_level(lc->sck, 0);
+        esp_rom_delay_us(1);
+    }
+    gpio_set_level(lc->sck, 1);   // 25th pulse: next reading = channel A, gain 128
+    esp_rom_delay_us(1);
+    gpio_set_level(lc->sck, 0);
+    portEXIT_CRITICAL(&lc_mux);
+
+    if (v & 0x800000) {
+        v |= 0xFF000000;          // sign-extend 24 bit two's complement
+    }
+    *out = (int32_t)v;
+    return true;
+}
+
+// Net reading (after tare, with sign), averaged over the last LC_AVERAGE readings.
+static int32_t lc_net(load_cell_t *lc, int32_t raw) {
+    int32_t net = (raw - lc->offset) * lc->sign;
+    lc->avg_buf[lc->avg_next] = net;
+    lc->avg_next = (lc->avg_next + 1) % LC_AVERAGE;
+    if (lc->avg_count < LC_AVERAGE) {
+        lc->avg_count++;
+    }
+    int64_t sum = 0;
+    for (int k = 0; k < lc->avg_count; k++) {
+        sum += lc->avg_buf[k];
+    }
+    return (int32_t)(sum / lc->avg_count);
+}
+
+static void lc_tare(void) {
+    ESP_LOGI(LC_TAG, "Taring: Keep the Bars Unloaded for ~%d s...", LC_TARE_SAMPLES / 10);
+    for (int i = 0; i < 2; i++) {
+        load_cell_t *lc = &load_cells[i];
+        int64_t sum = 0;
+        int n = 0;
+        int32_t lo = INT32_MAX, hi = INT32_MIN;
+        for (int k = 0; k < LC_TARE_SAMPLES; k++) {
+            int32_t raw = 0;
+            if (hx711_read(lc, &raw)) {
+                sum += raw;
+                n++;
+                if (raw < lo) lo = raw;
+                if (raw > hi) hi = raw;
+            }
+        }
+        if (n > 0 && lo == hi) {
+            // A floating DT pin reads a constant (GPIO 35 has no internal pull up), so "ready" is fake.
+            ESP_LOGE(LC_TAG, "%s: Every Reading Was %ld: HX711 Not Connected? Check the DT jumper (and VCC/GND/SCK)",
+                     lc->name, (long)lo);
+            n = 0;
+        }
+        lc->ok = n > 0;
+        lc->same_count = 0;
+        lc->offset = n > 0 ? (int32_t)(sum / n) : 0;
+        lc->avg_count = 0;
+        lc->avg_next = 0;
+        if (lc->ok) {
+            ESP_LOGI(LC_TAG, "%s: Tare %ld (%d readings)", lc->name, (long)lc->offset, n);
+        } else {
+            ESP_LOGE(LC_TAG, "%s: HX711 Not Answering. Check DT/SCK (swapped?), VCC on 3.3 V and GND", lc->name);
+        }
+    }
+}
+
+static void loadcell_task(void *arg) {
+    (void)arg;
+    lc_tare();
+    int64_t last_print = 0;
+    int32_t net[2] = {0, 0};
+    bool fresh[2] = {false, false};
+    while (1) {
+        for (int i = 0; i < 2; i++) {
+            int32_t raw = 0;
+            if (hx711_read(&load_cells[i], &raw)) {
+                load_cell_t *lc = &load_cells[i];
+                lc->same_count = (raw == lc->last_raw) ? lc->same_count + 1 : 0;
+                lc->last_raw = raw;
+                if (lc->same_count >= LC_STUCK_READINGS) {
+                    if (lc->ok) {
+                        lc->ok = false;
+                        ESP_LOGE(LC_TAG, "%s: Reading Stuck at %ld: HX711 Disconnected? Check the DT jumper", lc->name, (long)raw);
+                    }
+                    fresh[i] = false;
+                    continue;
+                }
+                if (!load_cells[i].ok) {
+                    load_cells[i].ok = true;
+                    ESP_LOGW(LC_TAG, "%s: HX711 Answering Now (reboot to tare it)", load_cells[i].name);
+                }
+                net[i] = lc_net(&load_cells[i], raw);
+                fresh[i] = true;
+            } else if (load_cells[i].ok) {
+                load_cells[i].ok = false;
+                ESP_LOGE(LC_TAG, "%s: HX711 Stopped Answering. Loose jumper?", load_cells[i].name);
+            }
+        }
+        int64_t t = now_ms();
+        if (t - last_print >= LC_PRINT_MS) {
+            last_print = t;
+            char text[160];
+            int len = 0;
+            for (int i = 0; i < 2; i++) {
+                if (!fresh[i]) {
+                    len += snprintf(text + len, sizeof(text) - len, "%s: ---   ", load_cells[i].name);
+                } else if (load_cells[i].counts_per_gram > 0.0f) {
+                    len += snprintf(text + len, sizeof(text) - len, "%s: %+8ld (%+.1f g)   ", load_cells[i].name,
+                                    (long)net[i], (double)(net[i] / load_cells[i].counts_per_gram));
+                } else {
+                    len += snprintf(text + len, sizeof(text) - len, "%s: %+8ld   ", load_cells[i].name, (long)net[i]);
+                }
+            }
+            if (fresh[0] && fresh[1]) {
+                snprintf(text + len, sizeof(text) - len, "Sum: %+9ld", (long)(net[0] + net[1]));
+            }
+            ESP_LOGI(LC_TAG, "%s", text);
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+}
+
 /* Pulse sensor */
 
 static adc_oneshot_unit_handle_t pulse_adc = NULL;
@@ -931,7 +1136,7 @@ static void pulse_task(void *arg) {
                  PULSE_SETTLE_MS / 1000, PULSE_SECONDS);
         vTaskDelay(pdMS_TO_TICKS(PULSE_SETTLE_MS));
 
-        // Fixed rate sampling: 20 ms = 2 ticks at CONFIG_FREERTOS_HZ 100.
+        // Fixed-rate sampling: 20 ms = 2 ticks at CONFIG_FREERTOS_HZ 100.
         int64_t start_us = esp_timer_get_time();
         TickType_t last_wake = xTaskGetTickCount();
         int lo = 4095, hi = 0;
@@ -1072,7 +1277,7 @@ void app_main(void) {
     }
     ESP_ERROR_CHECK(ret);
 
-    ESP_LOGI(TAG, "--- MediSense v%s: 7 Lids + Camera UART + Wi-Fi + Events + Heartbeat + Reminders + Pulse (re-arm %d ms, camera wait %d ms) ---",
+    ESP_LOGI(TAG, "--- MediSense v%s: 7 Lids + Camera UART + Wi-Fi + Events + Heartbeat + Reminders + Pulse + Load Cells (re-arm %d ms, camera wait %d ms) ---",
              FIRMWARE_VERSION, REARM_CLOSED_MS, CAMERA_WAIT_MS);
 
     // Reed rail has no external resistors
@@ -1108,6 +1313,8 @@ void app_main(void) {
     xTaskCreate(reminder_task, "reminder_task", 4096, NULL, 4, NULL);
     pulse_init();
     xTaskCreate(pulse_task, "pulse_task", 6144, NULL, 5, &pulse_task_handle);
+    load_cells_init();
+    xTaskCreate(loadcell_task, "loadcell_task", 4096, NULL, 3, NULL);
 
     EventBits_t bits = xEventGroupWaitBits(wifi_events, WIFI_CONNECTED_BIT,
                                            pdFALSE, pdTRUE,
