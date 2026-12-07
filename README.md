@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="frontend/public/medisense-horizontal-color.svg" alt="MediSense" width="360">
+  <img src="frontend/public/medisense-horizontal-color.svg" alt="MediSense" width="480">
 </p>
 
 <p align="center">
@@ -20,16 +20,23 @@ MediSense checks whether the right compartment of a 7-day pill organizer was act
 > MediSense only records physical interactions, so "opened" does not mean the pill was taken. The system does not diagnose anything or make medication decisions, and pulse readings are for information only, since this is a student prototype and not a medical device.
 
 <p align="center">
-  <img src="docs/images/ms_rig.png" alt="MediSense station" width="50%">
+  <img src="docs/images/rig_iso_back_left.png" alt="MediSense dashboard" width="90%">
 </p>
 
-> MediSense Rig Setup  
+> Rig Setup Back Left View Render  
 
 <p align="center">
-  <img src="docs/images/ms_dash.png" alt="MediSense dashboard" width="60%">
+  <img src="docs/images/ms_dash.png" alt="MediSense dashboard" width="70%">
 </p>
 
 > MediSense Dashboard 
+
+<p align="center">
+  <img src="docs/images/eng_draw.png" alt="MediSense dashboard" width="90%">
+</p>
+
+> Rig Drawing
+
 
 ## Features
 
