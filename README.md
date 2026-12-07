@@ -20,22 +20,17 @@ MediSense checks whether the right compartment of a 7-day pill organizer was act
 > MediSense only records physical interactions, so "opened" does not mean the pill was taken. The system does not diagnose anything or make medication decisions, and pulse readings are for information only, since this is a student prototype and not a medical device.
 
 <p align="center">
-  <img src="docs/images/rig_iso_back_left.png" alt="MediSense dashboard" width="90%">
+  <img src="docs/images/rig_iso_back_left.png" alt="MediSense Rig BL" width="75%">
+  <img src="docs/images/eng_draw.png" alt="MediSense Eng Drawing" width="90%">
 </p>
 
-> Rig Setup Back Left View Render  
+> Rig Setup (Back Left View) Render and Drawing 
 
 <p align="center">
-  <img src="docs/images/ms_dash.png" alt="MediSense dashboard" width="70%">
+  <img src="docs/images/ms_dash.png" alt="MediSense Dashboard" width="60%">
 </p>
 
 > MediSense Dashboard 
-
-<p align="center">
-  <img src="docs/images/eng_draw.png" alt="MediSense dashboard" width="90%">
-</p>
-
-> Rig Drawing
 
 
 ## Features
@@ -82,6 +77,8 @@ A hand over the organizer can hide a tag but can't create one, so if the camera 
 | Camera, all lids closed for 60s | 0 false opens |
 | Camera, hand held over the tags for 10s | 0 false opens |
 | Camera, each lid opened 5 times | Detected on all 7 lids, decision margin 0.43 to 0.82 |
+| Pulse sensor, 5 readings vs a manual 10s count | Within 5 BPM on 5 / 5 (mean error 3.8 BPM) |
+| Pulse reading, station to dashboard | Stored with BPM and signal quality (pass) |
 | Unit tests (pytest) | 175 passing |
 
 | Measure | Median |
