@@ -31,7 +31,7 @@ static const char *PULSE_TAG = "PULSE";
 static const char *LC_TAG = "LOAD_CELL";
 
 #define DEVICE_ID "medstation01"
-#define FIRMWARE_VERSION "0.6.0"
+#define FIRMWARE_VERSION "0.7.0"
 
 // One entry per lid, left to right
 // Reed switch between the pin and GND, internal pull up: magnet near (closed) = LOW, magnet away (open) = HIGH.
@@ -122,7 +122,7 @@ static const lid_cfg_t LIDS[] = {
 // posted to /api/pulse. The backend works out the BPM (app/pulse_rules.py).
 #define PULSE_PIN GPIO_NUM_34
 #define PULSE_HOLD_MS 1500
-#define PULSE_SETTLE_MS 2000
+#define PULSE_SETTLE_MS 4000   // v0.7.0: was 2000; the first ~2 s after the finger lands spoiled periodicity (Dec 6 readings)
 #define PULSE_RATE_HZ 50
 #define PULSE_SECONDS 10
 #define PULSE_SAMPLES (PULSE_RATE_HZ * PULSE_SECONDS)
@@ -141,13 +141,21 @@ static const lid_cfg_t LIDS[] = {
 #define LC2_SCK_PIN GPIO_NUM_33
 #define LC1_SIGN 1                // set to -1 if bar #1 goes negative when pressed
 #define LC2_SIGN 1                // set to -1 if bar #2 goes negative when pressed
-#define LC1_COUNTS_PER_GRAM 0.0f  // 0 = not calibrated yet (print counts only)
-#define LC2_COUNTS_PER_GRAM 0.0f
+#define LC1_COUNTS_PER_GRAM 928.0f  // calibrated Dec 6: 22.01 g (3 quarters + nickel) at Sun and at Sat; 0 = not calibrated (counts only)
+#define LC2_COUNTS_PER_GRAM 909.0f  // calibrated Dec 6 (same run)
 #define LC_TARE_SAMPLES 20        // ~2 s at the HX711's 10 readings per second
 #define LC_AVERAGE 5              // moving average over the last 5 readings
 #define LC_PRINT_MS 500
 #define LC_READY_TIMEOUT_MS 300   // no reading this long = HX711 not answering
 #define LC_STUCK_READINGS 20      // this many identical readings in a row = DT not connected (GPIO 35 has no pull up)
+// weight_change (v0.7.0): only when BOTH bars answer and BOTH are calibrated (counts per gram > 0); otherwise events go out as in v0.6.0.
+#define LC_HISTORY 256            // summed grams with timestamps, ~25 s at ~10 readings per second
+#define LC_BEFORE_FROM_MS 4000    // "before" weight = average from 4.0 s ...
+#define LC_BEFORE_TO_MS 1500      // ... to 1.5 s before the lid opened (skips the latch press)
+#define LC_SETTLE_MS 1500         // after the lid closes, wait this long (hand off, board settles) ...
+#define LC_AFTER_MS 1000          // ... then average this long for the "after" weight
+#define LC_CLOSE_WAIT_MS 15000    // lid still open after this long = send the event without weight_change
+#define LC_MIN_SAMPLES 3          // fewer readings than this in a window = no weight_change
 
 typedef struct {
     int compartment;
@@ -158,9 +166,9 @@ static EventGroupHandle_t wifi_events;
 static QueueHandle_t event_queue;
 
 static int last_reading[NUM_LIDS];
-static int stable_state[NUM_LIDS];
+static volatile int stable_state[NUM_LIDS];
 static int64_t last_change_time_ms[NUM_LIDS];
-static int64_t closed_since_ms[NUM_LIDS];   // when the lid last became CLOSED
+static volatile int64_t closed_since_ms[NUM_LIDS];   // when the lid last became CLOSED
 static int ignored_count[NUM_LIDS];         // OPENs ignored by the re-arm guard
 
 // Latest camera report per compartment (index = compartment number).
@@ -451,20 +459,26 @@ static void parse_status(const char *resp, char *out, int out_size) {
 static void show_result(int compartment, const char *status);
 
 // cam_comp = 0 means no camera reading: the event is sent lid only.
-static void post_event(int compartment, int cam_comp, float cam_conf) {
+// has_weight = false leaves weight_change out (backend stores null).
+static void post_event(int compartment, int cam_comp, float cam_conf, bool has_weight, float weight_g) {
     char body[256];
+    int len;
     if (cam_comp > 0) {
         if (cam_conf < 0.0f) cam_conf = 0.0f;
         if (cam_conf > 1.0f) cam_conf = 1.0f;
-        snprintf(body, sizeof(body),
-                 "{\"device_id\":\"%s\",\"compartment\":%d,\"lid_open\":true,"
-                 "\"camera_compartment\":%d,\"camera_confidence\":%.2f}",
-                 DEVICE_ID, compartment, cam_comp, (double)cam_conf);
+        len = snprintf(body, sizeof(body),
+                       "{\"device_id\":\"%s\",\"compartment\":%d,\"lid_open\":true,"
+                       "\"camera_compartment\":%d,\"camera_confidence\":%.2f",
+                       DEVICE_ID, compartment, cam_comp, (double)cam_conf);
     } else {
-        snprintf(body, sizeof(body),
-                 "{\"device_id\":\"%s\",\"compartment\":%d,\"lid_open\":true}",
-                 DEVICE_ID, compartment);
+        len = snprintf(body, sizeof(body),
+                       "{\"device_id\":\"%s\",\"compartment\":%d,\"lid_open\":true",
+                       DEVICE_ID, compartment);
     }
+    if (has_weight) {
+        len += snprintf(body + len, sizeof(body) - len, ",\"weight_change\":%.1f", (double)weight_g);
+    }
+    snprintf(body + len, sizeof(body) - len, "}");
 
     static char resp[HTTP_RESPONSE_MAX];   // only post_task calls this
     long long elapsed = 0;
@@ -888,6 +902,53 @@ static load_cell_t load_cells[2] = {
 };
 static portMUX_TYPE lc_mux = portMUX_INITIALIZER_UNLOCKED;
 
+// Summed weight history (grams), written by loadcell_task, read by post_task.
+typedef struct {
+    int64_t t_ms;
+    float grams;
+} lc_sample_t;
+static lc_sample_t lc_hist[LC_HISTORY];
+static int lc_hist_next = 0;
+static int lc_hist_count = 0;
+static portMUX_TYPE lc_hist_mux = portMUX_INITIALIZER_UNLOCKED;
+static volatile bool lc_weighing = false;   // both bars answering + calibrated
+
+static bool lc_calibrated(void) {
+    return LC1_COUNTS_PER_GRAM > 0.0f && LC2_COUNTS_PER_GRAM > 0.0f;
+}
+
+static void lc_hist_add(int64_t t, float grams) {
+    portENTER_CRITICAL(&lc_hist_mux);
+    lc_hist[lc_hist_next].t_ms = t;
+    lc_hist[lc_hist_next].grams = grams;
+    lc_hist_next = (lc_hist_next + 1) % LC_HISTORY;
+    if (lc_hist_count < LC_HISTORY) {
+        lc_hist_count++;
+    }
+    portEXIT_CRITICAL(&lc_hist_mux);
+}
+
+// Average summed grams with from_ms <= t < to_ms. False if fewer than LC_MIN_SAMPLES readings.
+static bool lc_hist_average(int64_t from_ms, int64_t to_ms, float *out, int *n_out) {
+    double sum = 0.0;
+    int n = 0;
+    portENTER_CRITICAL(&lc_hist_mux);
+    for (int k = 0; k < lc_hist_count; k++) {
+        const lc_sample_t *smp = &lc_hist[k];
+        if (smp->t_ms >= from_ms && smp->t_ms < to_ms) {
+            sum += smp->grams;
+            n++;
+        }
+    }
+    portEXIT_CRITICAL(&lc_hist_mux);
+    if (n_out) *n_out = n;
+    if (n < LC_MIN_SAMPLES) {
+        return false;
+    }
+    *out = (float)(sum / n);
+    return true;
+}
+
 static void load_cells_init(void) {
     for (int i = 0; i < 2; i++) {
         gpio_config_t sck_cfg = {
@@ -1029,6 +1090,11 @@ static void loadcell_task(void *arg) {
             }
         }
         int64_t t = now_ms();
+        bool weighing = lc_calibrated() && fresh[0] && fresh[1] && load_cells[0].ok && load_cells[1].ok;
+        lc_weighing = weighing;
+        if (weighing) {
+            lc_hist_add(t, net[0] / load_cells[0].counts_per_gram + net[1] / load_cells[1].counts_per_gram);
+        }
         if (t - last_print >= LC_PRINT_MS) {
             last_print = t;
             char text[160];
@@ -1043,7 +1109,10 @@ static void loadcell_task(void *arg) {
                     len += snprintf(text + len, sizeof(text) - len, "%s: %+8ld   ", load_cells[i].name, (long)net[i]);
                 }
             }
-            if (fresh[0] && fresh[1]) {
+            if (weighing) {
+                snprintf(text + len, sizeof(text) - len, "Total: %+.1f g",
+                         (double)(net[0] / load_cells[0].counts_per_gram + net[1] / load_cells[1].counts_per_gram));
+            } else if (fresh[0] && fresh[1]) {
                 snprintf(text + len, sizeof(text) - len, "Sum: %+9ld", (long)(net[0] + net[1]));
             }
             ESP_LOGI(LC_TAG, "%s", text);
@@ -1215,6 +1284,13 @@ static void post_task(void *arg) {
             continue;
         }
 
+        // "Before" weight right away, while the history still covers the seconds before the lid opened.
+        float before_g = 0.0f;
+        int before_n = 0;
+        bool have_before = lc_weighing &&
+                           lc_hist_average(ev.opened_ms - LC_BEFORE_FROM_MS, ev.opened_ms - LC_BEFORE_TO_MS,
+                                           &before_g, &before_n);
+
         int cam_comp = 0;
         float cam_conf = 0.0f;
         int64_t since = ev.opened_ms - CAMERA_LOOKBACK_MS;
@@ -1252,6 +1328,62 @@ static void post_task(void *arg) {
             }
         }
 
+        // Weight change: wait for this lid to close, let the board settle, compare with "before".
+        bool has_weight = false;
+        float weight_g = 0.0f;
+        if (have_before) {
+            int idx = -1;
+            for (int i = 0; i < NUM_LIDS; i++) {
+                if (LIDS[i].compartment == ev.compartment) {
+                    idx = i;
+                    break;
+                }
+            }
+            int64_t closed_at = 0;
+            int64_t give_up = ev.opened_ms + LC_CLOSE_WAIT_MS;
+            if (idx >= 0) {
+                ESP_LOGI(LC_TAG, "Weight: Compartment %d Before %.1f g (%d readings), Waiting for the Lid to Close...",
+                         ev.compartment, (double)before_g, before_n);
+                while (now_ms() < give_up) {
+                    // closed_since_ms is 64 bit and written by the lid loop: read until two reads match (no torn value).
+                    int64_t cs = closed_since_ms[idx], prev;
+                    do {
+                        prev = cs;
+                        cs = closed_since_ms[idx];
+                    } while (cs != prev);
+                    if (stable_state[idx] == LEVELS_WHEN_CLOSED && cs > ev.opened_ms) {
+                        closed_at = cs;
+                        break;
+                    }
+                    vTaskDelay(pdMS_TO_TICKS(50));
+                }
+            }
+            if (closed_at > 0) {
+                int64_t from = closed_at + LC_SETTLE_MS;
+                int64_t to = from + LC_AFTER_MS;
+                while (now_ms() < to) {
+                    vTaskDelay(pdMS_TO_TICKS(50));
+                }
+                float after_g = 0.0f;
+                int after_n = 0;
+                if (lc_weighing && lc_hist_average(from, to, &after_g, &after_n)) {
+                    weight_g = after_g - before_g;
+                    has_weight = true;
+                    ESP_LOGI(LC_TAG, "Weight Change: Compartment %d %+.1f g (before %.1f g, after %.1f g, %d readings)",
+                             ev.compartment, (double)weight_g, (double)before_g, (double)after_g, after_n);
+                } else {
+                    ESP_LOGW(LC_TAG, "Weight: Compartment %d No Steady Reading After Closing (%d readings), Sent Without Weight",
+                             ev.compartment, after_n);
+                }
+            } else {
+                ESP_LOGW(LC_TAG, "Weight: Compartment %d Lid Still Open After %d s, Sent Without Weight",
+                         ev.compartment, LC_CLOSE_WAIT_MS / 1000);
+            }
+        } else if (lc_calibrated()) {
+            ESP_LOGW(LC_TAG, "Weight: Compartment %d No Steady Reading Before Opening (load cells %s, %d readings), Sent Without Weight",
+                     ev.compartment, lc_weighing ? "OK" : "not answering", before_n);
+        }
+
         if (!(xEventGroupGetBits(wifi_events) & WIFI_CONNECTED_BIT)) {
             ESP_LOGW(NET_TAG, "No Wi-Fi: Compartment %d Event Not Sent", ev.compartment);
             continue;
@@ -1262,7 +1394,7 @@ static void post_task(void *arg) {
         } else {
             ESP_LOGI(NET_TAG, "Sending Event: Compartment %d, Lid Only", ev.compartment);
         }
-        post_event(ev.compartment, cam_comp, cam_conf);
+        post_event(ev.compartment, cam_comp, cam_conf, has_weight, weight_g);
     }
 }
 
@@ -1277,7 +1409,7 @@ void app_main(void) {
     }
     ESP_ERROR_CHECK(ret);
 
-    ESP_LOGI(TAG, "--- MediSense v%s: 7 Lids + Camera UART + Wi-Fi + Events + Heartbeat + Reminders + Pulse + Load Cells (re-arm %d ms, camera wait %d ms) ---",
+    ESP_LOGI(TAG, "--- MediSense v%s: 7 Lids + Camera UART + Wi-Fi + Events + Heartbeat + Reminders + Pulse + Load Cells + Weight Change (re-arm %d ms, camera wait %d ms) ---",
              FIRMWARE_VERSION, REARM_CLOSED_MS, CAMERA_WAIT_MS);
 
     // Reed rail has no external resistors
